@@ -25,7 +25,6 @@ func TestCurves_OnlyApprovedEntries(t *testing.T) {
 	want := []tls.CurveID{
 		tls.X25519MLKEM768,
 		tls.SecP384r1MLKEM1024,
-		tls.X25519,
 		tls.CurveP384,
 	}
 	if !slices.Equal(tlsconfig.Curves, want) {
@@ -36,6 +35,7 @@ func TestCurves_OnlyApprovedEntries(t *testing.T) {
 func TestCurves_ExcludesWeakPrimitives(t *testing.T) {
 	forbidden := []tls.CurveID{
 		tls.SecP256r1MLKEM768, // weakest ML-KEM hybrid (P-256 component)
+		tls.X25519,            // classical X25519 is not CNSA 2.0
 		tls.CurveP256,         // not CNSA 2.0
 		tls.CurveP521,         // niche, no current peers
 	}
@@ -90,6 +90,42 @@ func TestIntegration_NegotiatesPQHybrid(t *testing.T) {
 	pqHybrids := []tls.CurveID{tls.X25519MLKEM768, tls.SecP384r1MLKEM1024}
 	if !slices.Contains(pqHybrids, state.CurveID) {
 		t.Errorf("negotiated curve = %v, want one of %v (PQ hybrid)", state.CurveID, pqHybrids)
+	}
+}
+
+// TestIntegration_ClassicalClientFallsBackToP384 checks that a client without
+// ML-KEM that leads with an X25519 key share still connects over P-384.
+func TestIntegration_ClassicalClientFallsBackToP384(t *testing.T) {
+	cert := selfSignedCert(t)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	srv.TLS = &tls.Config{
+		Certificates:     []tls.Certificate{cert},
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: tlsconfig.Curves,
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				RootCAs:          pool,
+				CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384},
+			},
+		},
+	}
+	resp, err := client.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("https get: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.TLS.CurveID != tls.CurveP384 {
+		t.Errorf("negotiated curve = %v, want %v", resp.TLS.CurveID, tls.CurveP384)
 	}
 }
 
