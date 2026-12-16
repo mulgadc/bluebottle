@@ -86,3 +86,82 @@ func signWithToken(t *testing.T, presigned bool) *http.Request {
 
 	return req
 }
+
+// An SSE-C customer key must never reach the log. The MD5 headers are masked too, because a
+// client can put the key there by mistake.
+func TestRedactedCanonicalRequest_MasksSSECustomerKeys(t *testing.T) {
+	const key = "c3ludGhldGljLXNzZS1jLWN1c3RvbWVyLWtleQ" // no padding, so the query form needs no escaping
+	headers := map[string]string{
+		"X-Amz-Server-Side-Encryption-Customer-Key":                 key + "A",
+		"X-Amz-Server-Side-Encryption-Customer-Key-MD5":             key + "B",
+		"X-Amz-Copy-Source-Server-Side-Encryption-Customer-Key":     key + "C",
+		"x-amz-copy-source-server-side-encryption-customer-key-md5": key + "D",
+	}
+
+	creds := aws.Credentials{AccessKeyID: oracleAKID, SecretAccessKey: oracleSecret}
+
+	t.Run("header", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodPut, "https://"+oracleHost+"/key", nil)
+		if err != nil {
+			t.Fatalf("build request: %v", err)
+		}
+		req.Header.Set("X-Amz-Content-Sha256", string(sigv4.UnsignedPayload))
+		for name, value := range headers {
+			req.Header.Set(name, value)
+		}
+		if err := v4.NewSigner().SignHTTP(context.Background(), creds, req,
+			string(sigv4.UnsignedPayload), "s3", "us-east-1", oracleTime, s3Opts("s3")...); err != nil {
+			t.Fatalf("SignHTTP: %v", err)
+		}
+
+		assertSSECMasked(t, req, headers, func(name string) string { return strings.ToLower(name) + ":<redacted>" })
+	})
+
+	t.Run("presigned", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodPut, "https://"+oracleHost+"/key", nil)
+		if err != nil {
+			t.Fatalf("build request: %v", err)
+		}
+		q := req.URL.Query()
+		q.Set("X-Amz-Expires", strconv.Itoa(900))
+		for name, value := range headers {
+			q.Set(name, value)
+		}
+		req.URL.RawQuery = q.Encode()
+
+		signedURI, _, err := v4.NewSigner().PresignHTTP(context.Background(), creds, req,
+			string(sigv4.UnsignedPayload), "s3", "us-east-1", oracleTime, s3Opts("s3")...)
+		if err != nil {
+			t.Fatalf("PresignHTTP: %v", err)
+		}
+		out, err := http.NewRequest(http.MethodPut, signedURI, nil)
+		if err != nil {
+			t.Fatalf("rebuild presigned request: %v", err)
+		}
+
+		assertSSECMasked(t, out, headers, func(name string) string { return name + "=<redacted>" })
+	})
+}
+
+// assertSSECMasked checks that each value is masked in the redacted form and kept in the signed one.
+func assertSSECMasked(t *testing.T, req *http.Request, values map[string]string, want func(string) string) {
+	t.Helper()
+
+	signed, err := sigv4.Parse(req, sigv4.WithTime(oracleTime))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+
+	out := signed.RedactedCanonicalRequest()
+	for name, value := range values {
+		if strings.Contains(out, value) {
+			t.Errorf("%s value reached the redacted canonical request:\n%s", name, out)
+		}
+		if !strings.Contains(out, want(name)) {
+			t.Errorf("missing %q in:\n%s", want(name), out)
+		}
+		if !strings.Contains(signed.CanonicalRequest(), value) {
+			t.Errorf("CanonicalRequest must keep %s; it is signed", name)
+		}
+	}
+}
