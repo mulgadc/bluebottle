@@ -95,16 +95,32 @@ func matchesAny(patterns []string, value string, caseInsensitive bool) bool {
 // "\" is an ordinary literal. A reference this door cannot resolve takes
 // failClosed, which the statement's Effect decides.
 func matchPattern(pattern, value string, keys ConditionKeys, failClosed bool) bool {
-	switch expanded, result := expandVariables(pattern, keys, true); result {
-	case expansionLiteral:
-		return MatchWildcard(pattern, value)
-	case expansionUnresolvable:
+	expanded, result := expandVariables(pattern, keys, true)
+	if result == expansionUnresolvable {
 		slog.Debug("iampolicy: policy variable is unresolvable at this door",
 			"pattern", pattern, "matches", failClosed)
 		return failClosed
-	default:
-		return matchGlob(expanded, value, true)
 	}
+	if tooLongToMatch(expanded, value) {
+		slog.Debug("iampolicy: request value is too long to match a wildcard",
+			"length", len(value), "matches", failClosed)
+		return failClosed
+	}
+	if result == expansionLiteral {
+		return MatchWildcard(pattern, value)
+	}
+	return matchGlob(expanded, value, true)
+}
+
+// maxMatchValueLen bounds the request value a wildcard is matched against, so
+// one match costs at most maxMatchValueLen x len(pattern) steps. The longest
+// S3 object ARN AWS evaluates is about 1101 bytes.
+const maxMatchValueLen = 4096
+
+// tooLongToMatch reports whether value is past maxMatchValueLen for a pattern
+// whose match cost grows with both inputs. "*" and literals cost one pass.
+func tooLongToMatch(pattern, value string) bool {
+	return len(value) > maxMatchValueLen && pattern != "*" && strings.ContainsAny(pattern, "*?")
 }
 
 // matchesAnyResource reports whether any resource pattern matches, resolving
