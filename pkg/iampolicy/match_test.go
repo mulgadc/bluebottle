@@ -331,7 +331,7 @@ func BenchmarkMatchPattern_CommonARN(b *testing.B) {
 // The worst case at the longest value that is matched: every restart after
 // the "*" rescans the whole literal run.
 func BenchmarkMatchPattern_WorstCaseAtLimit(b *testing.B) {
-	benchMatch(b, "*"+strings.Repeat("a", 1024)+"b", strings.Repeat("a", 2048))
+	benchMatch(b, "*"+strings.Repeat("a", 1024)+"b", strings.Repeat("a", 4096))
 }
 
 // A value past the limit with a policy-sized pattern.

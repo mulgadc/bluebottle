@@ -577,6 +577,7 @@ func TestEvaluate_LegacyVersionNotResourceIsLiteral(t *testing.T) {
 func TestEvaluate_OversizeResourceTakesFailClosed(t *testing.T) {
 	longKey := "arn:aws:s3:::bkt/" + strings.Repeat("a", 64<<10)
 	allow := doc("Allow", "s3:*", "arn:aws:s3:::bkt/*")
+	allowAll := doc("Allow", "s3:*", "*")
 	deny := doc("Deny", "s3:GetObject", "arn:aws:s3:::bkt/*"+strings.Repeat("a", 1000)+"b")
 
 	assert.Equal(t, iampolicy.Deny,
@@ -584,15 +585,15 @@ func TestEvaluate_OversizeResourceTakesFailClosed(t *testing.T) {
 		"an Allow must not match an oversize resource")
 	assert.Equal(t, iampolicy.Deny,
 		iampolicy.EvaluateWithKeys("s3:GetObject", longKey, []iampolicy.PolicyDocument{{
-			Version: "2012-10-17", Statement: []iampolicy.Statement{allow.Statement[0], deny.Statement[0]},
+			Version: "2012-10-17", Statement: []iampolicy.Statement{allowAll.Statement[0], deny.Statement[0]},
 		}}, nil),
 		"a Deny must match an oversize resource")
 }
 
-// An ARN of the maximum length AWS accepts is still matched normally.
+// A resource of exactly the match limit (4096 bytes) is still matched normally.
 func TestEvaluate_MaximumLengthResourceMatches(t *testing.T) {
 	prefix := "arn:aws:s3:::bkt/"
-	key := prefix + strings.Repeat("a", 2048-len("bkt/"))
+	key := prefix + strings.Repeat("a", 4096-len(prefix))
 	p := []iampolicy.PolicyDocument{doc("Allow", "s3:*", "arn:aws:s3:::bkt/*a")}
 	assert.Equal(t, iampolicy.Allow, iampolicy.EvaluateWithKeys("s3:GetObject", key, p, nil))
 }
