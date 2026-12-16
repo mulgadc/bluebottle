@@ -27,11 +27,23 @@ func MatchWildcard(pattern, value string) bool {
 // "\x" element matches a literal x, which is how an expanded policy variable
 // keeps a "*" in a principal attribute from acting as a wildcard.
 func matchGlob(pattern, value string, escapes bool) bool {
+	matched, _ := scanGlob(pattern, value, escapes, -1)
+	return matched
+}
+
+// scanGlob runs matchGlob's scan and stops after budget steps, reporting
+// finished false. A negative budget is unlimited. Each step is O(1), so the
+// budget bounds the cost that a long request value can cause.
+func scanGlob(pattern, value string, escapes bool, budget int) (matched, finished bool) {
 	// Greedy scan with a single backtrack point at the most recent "*", which
 	// keeps patterns like a*a*a*b linear rather than exponential.
 	var p, v int
 	star, starV := -1, 0
 	for v < len(value) {
+		if budget == 0 {
+			return false, false
+		}
+		budget--
 		b, meta, width := token(pattern, p, escapes)
 		switch {
 		case meta && b == '*':
@@ -44,7 +56,7 @@ func matchGlob(pattern, value string, escapes bool) bool {
 			starV++
 			p, v = star+1, starV
 		default:
-			return false
+			return false, true
 		}
 	}
 
@@ -55,7 +67,7 @@ func matchGlob(pattern, value string, escapes bool) bool {
 		}
 		p += width
 	}
-	return p == len(pattern)
+	return p == len(pattern), true
 }
 
 // token decodes the pattern element at p: its byte, whether it is a
@@ -95,17 +107,29 @@ func matchesAny(patterns []string, value string, caseInsensitive bool) bool {
 // "\" is an ordinary literal. A reference this door cannot resolve takes
 // failClosed, which the statement's Effect decides.
 func matchPattern(pattern, value string, keys ConditionKeys, failClosed bool) bool {
-	switch expanded, result := expandVariables(pattern, keys, true); result {
-	case expansionLiteral:
-		return MatchWildcard(pattern, value)
-	case expansionUnresolvable:
+	expanded, result := expandVariables(pattern, keys, true)
+	switch {
+	case result == expansionUnresolvable:
 		slog.Debug("iampolicy: policy variable is unresolvable at this door",
 			"pattern", pattern, "matches", failClosed)
 		return failClosed
-	default:
-		return matchGlob(expanded, value, true)
+	case result == expansionLiteral && !strings.ContainsAny(pattern, "*?"):
+		return pattern == value
+	case expanded == "*":
+		return true
 	}
+	matched, finished := scanGlob(expanded, value, result != expansionLiteral, maxMatchSteps)
+	if !finished {
+		slog.Debug("iampolicy: wildcard match exceeded its step budget",
+			"length", len(value), "matches", failClosed)
+		return failClosed
+	}
+	return matched
 }
+
+// maxMatchSteps bounds one wildcard match, so a long request value cannot hold
+// a gateway core. It fits a 1024-element segment after "*" on a 4096-byte value.
+const maxMatchSteps = 1024 * 4096
 
 // matchesAnyResource reports whether any resource pattern matches, resolving
 // policy variables first. Matching is case-sensitive, per AWS.

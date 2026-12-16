@@ -2,6 +2,7 @@ package iampolicy_test
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/mulgadc/bluebottle/pkg/iampolicy"
@@ -568,4 +569,60 @@ func TestEvaluate_LegacyVersionNotResourceIsLiteral(t *testing.T) {
 	allowLiteral := doc("Allow", "s3:GetObject", "arn:aws:s3:::home/*")
 	assert.Equal(t, iampolicy.Allow, iampolicy.EvaluateWithKeys("s3:GetObject", "arn:aws:s3:::home/${aws:username}/a",
 		[]iampolicy.PolicyDocument{deny, allowLiteral}, alice), "the literal path is inside the 2008 NotResource")
+}
+
+// A wildcard match that needs more scan steps than its budget takes the
+// fail-closed result: a Deny applies and an Allow does not. A cheap match on
+// the same long value still gives the AWS result.
+func TestEvaluate_CostlyResourceMatchTakesFailClosed(t *testing.T) {
+	longKey := "arn:aws:s3:::bkt/" + strings.Repeat("a", 64<<10)
+	costly := "arn:aws:s3:::bkt/*" + strings.Repeat("a", 1000) + "b"
+	allowAll := doc("Allow", "s3:*", "*")
+	deny := doc("Deny", "s3:GetObject", "arn:aws:s3:::bkt/*"+strings.Repeat("a", 1000)+"b")
+
+	assert.Equal(t, iampolicy.Allow,
+		iampolicy.EvaluateWithKeys("s3:GetObject", longKey, []iampolicy.PolicyDocument{doc("Allow", "s3:*", "arn:aws:s3:::bkt/*")}, nil),
+		"a cheap Allow must match a long resource")
+	assert.Equal(t, iampolicy.Deny,
+		iampolicy.EvaluateWithKeys("s3:GetObject", longKey+"b", []iampolicy.PolicyDocument{doc("Allow", "s3:*", costly)}, nil),
+		"a costly Allow must not match, though AWS would match it")
+	assert.Equal(t, iampolicy.Deny,
+		iampolicy.EvaluateWithKeys("s3:GetObject", longKey, []iampolicy.PolicyDocument{{
+			Version: "2012-10-17", Statement: []iampolicy.Statement{allowAll.Statement[0], deny.Statement[0]},
+		}}, nil),
+		"a costly Deny must apply")
+}
+
+// listPolicy allows s3:ListBucket and adds one StringLike statement on s3:prefix.
+func listPolicy(effect, prefixPattern string) []iampolicy.PolicyDocument {
+	stmt := iampolicy.Statement{
+		Effect: effect, Action: iampolicy.StringOrArr{"s3:ListBucket"}, Resource: iampolicy.StringOrArr{"*"},
+		Condition: map[string]map[string]iampolicy.ConditionValue{
+			"StringLike": {"s3:prefix": {prefixPattern}},
+		},
+	}
+	stmts := []iampolicy.Statement{stmt}
+	if effect == "Deny" {
+		allow := iampolicy.Statement{Effect: "Allow", Action: iampolicy.StringOrArr{"s3:ListBucket"}, Resource: iampolicy.StringOrArr{"*"}}
+		stmts = []iampolicy.Statement{allow, stmt}
+	}
+	return []iampolicy.PolicyDocument{{Version: "2012-10-17", Statement: stmts}}
+}
+
+func evaluateList(prefix string, p []iampolicy.PolicyDocument) iampolicy.Decision {
+	keys := iampolicy.ConditionKeys{iampolicy.KeyS3Prefix: prefix}
+	return iampolicy.EvaluateWithKeys("s3:ListBucket", "arn:aws:s3:::bkt", p, keys)
+}
+
+// StringLike on s3:prefix gives the AWS result for a cheap pattern at any
+// prefix length, and fails closed only when the scan exceeds its budget.
+func TestEvaluate_PrefixConditionStepBudget(t *testing.T) {
+	long := strings.Repeat("a", 64<<10)
+
+	assert.Equal(t, iampolicy.Allow, evaluateList("public/"+long, listPolicy("Allow", "public/*")),
+		"a cheap Allow matches a long prefix")
+	assert.Equal(t, iampolicy.Allow, evaluateList(strings.Repeat("a", 1024), listPolicy("Deny", "*"+strings.Repeat("b", 5000))),
+		"a Deny whose literal cannot fit the prefix does not apply")
+	assert.Equal(t, iampolicy.Deny, evaluateList(long, listPolicy("Deny", "*"+strings.Repeat("a", 1000)+"b")),
+		"a costly Deny applies")
 }

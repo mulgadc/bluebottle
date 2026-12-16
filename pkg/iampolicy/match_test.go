@@ -1,6 +1,7 @@
 package iampolicy
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -311,4 +312,75 @@ func TestSplitARN(t *testing.T) {
 			assert.Equal(t, tt.want, got)
 		})
 	}
+}
+
+// benchMatch measures matchPattern for one pattern and value shape.
+func benchMatch(b *testing.B, pattern, value string) {
+	b.Helper()
+	b.ReportAllocs()
+	for b.Loop() {
+		matchPattern(pattern, value, nil, false)
+	}
+}
+
+func BenchmarkMatchPattern_CommonARN(b *testing.B) {
+	benchMatch(b, "arn:aws:s3:::my-bucket/home/*/reports/*.csv",
+		"arn:aws:s3:::my-bucket/home/alice/reports/2026/q4.csv")
+}
+
+// The costliest scan that still finishes inside the step budget.
+func BenchmarkMatchPattern_WorstCaseAtLimit(b *testing.B) {
+	benchMatch(b, "*"+strings.Repeat("a", 1023)+"b", strings.Repeat("a", 4096))
+}
+
+// A long value with a policy-sized pattern: the scan stops at the budget.
+func BenchmarkMatchPattern_WorstCaseOversizeValue(b *testing.B) {
+	benchMatch(b, "*"+strings.Repeat("a", 10000)+"b", strings.Repeat("a", 64<<10))
+}
+
+// The budget counts one step per scanned element: "abc" against itself takes
+// three steps, so a budget of two stops before the match finishes.
+func TestScanGlob_Budget(t *testing.T) {
+	for _, escapes := range []bool{false, true} {
+		matched, finished := scanGlob("a?c", "abc", escapes, 3)
+		assert.True(t, matched)
+		assert.True(t, finished)
+		_, finished = scanGlob("a?c", "abc", escapes, 2)
+		assert.False(t, finished)
+		matched, finished = scanGlob("a?c", "abc", escapes, -1)
+		assert.True(t, matched && finished, "a negative budget is unlimited")
+	}
+}
+
+// matchPattern gives the exact result inside the budget and failClosed past
+// it, in both directions. "*", literals and ${*} never reach the budget.
+func TestMatchPattern_StepBudget(t *testing.T) {
+	costly := "*" + strings.Repeat("a", 1023) + "b"
+	inside := strings.Repeat("a", 4096)
+	past := strings.Repeat("a", 64<<10)
+
+	for _, failClosed := range []bool{true, false} {
+		assert.False(t, matchPattern(costly, inside, nil, failClosed), "inside the budget the result is exact")
+		assert.True(t, matchPattern(costly, inside[:4095]+"b", nil, failClosed))
+		assert.Equal(t, failClosed, matchPattern(costly, past, nil, failClosed))
+		assert.True(t, matchPattern("*", past, nil, failClosed))
+		assert.True(t, matchPattern(past, past, nil, failClosed))
+		assert.True(t, matchPattern("a*", past, nil, failClosed))
+		assert.True(t, matchPattern(past+"${*}", past+"*", nil, failClosed),
+			"an escaped * from ${*} is a literal")
+	}
+}
+
+// A Deny on a costly Resource and a Deny on the same NotResource both apply
+// past the budget, so neither selector widens access.
+func TestMatchesResource_DenySelectorsPastBudget(t *testing.T) {
+	resource := "arn:aws:s3:::bkt/" + strings.Repeat("a", 64<<10)
+	pattern := "arn:aws:s3:::bkt/*" + strings.Repeat("a", 1023) + "b"
+	deny := Statement{Effect: "Deny", Resource: StringOrArr{pattern}}
+	notDeny := Statement{Effect: "Deny", NotResource: StringOrArr{pattern}}
+
+	assert.True(t, deny.matchesResource(resource, nil, true))
+	assert.True(t, notDeny.matchesResource(resource, nil, true))
+	assert.False(t, deny.matchesResource(resource, nil, false))
+	assert.False(t, notDeny.matchesResource(resource, nil, false))
 }
