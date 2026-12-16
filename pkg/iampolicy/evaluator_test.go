@@ -2,6 +2,7 @@ package iampolicy_test
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/mulgadc/bluebottle/pkg/iampolicy"
@@ -568,4 +569,49 @@ func TestEvaluate_LegacyVersionNotResourceIsLiteral(t *testing.T) {
 	allowLiteral := doc("Allow", "s3:GetObject", "arn:aws:s3:::home/*")
 	assert.Equal(t, iampolicy.Allow, iampolicy.EvaluateWithKeys("s3:GetObject", "arn:aws:s3:::home/${aws:username}/a",
 		[]iampolicy.PolicyDocument{deny, allowLiteral}, alice), "the literal path is inside the 2008 NotResource")
+}
+
+// A request value longer than any ARN AWS accepts cannot be matched, so a
+// Deny applies and an Allow does not. A pathological pattern against such a
+// value otherwise costs len(pattern) x len(value) CPU on the gateway.
+func TestEvaluate_OversizeResourceTakesFailClosed(t *testing.T) {
+	longKey := "arn:aws:s3:::bkt/" + strings.Repeat("a", 64<<10)
+	allow := doc("Allow", "s3:*", "arn:aws:s3:::bkt/*")
+	deny := doc("Deny", "s3:GetObject", "arn:aws:s3:::bkt/*"+strings.Repeat("a", 1000)+"b")
+
+	assert.Equal(t, iampolicy.Deny,
+		iampolicy.EvaluateWithKeys("s3:GetObject", longKey, []iampolicy.PolicyDocument{allow}, nil),
+		"an Allow must not match an oversize resource")
+	assert.Equal(t, iampolicy.Deny,
+		iampolicy.EvaluateWithKeys("s3:GetObject", longKey, []iampolicy.PolicyDocument{{
+			Version: "2012-10-17", Statement: []iampolicy.Statement{allow.Statement[0], deny.Statement[0]},
+		}}, nil),
+		"a Deny must match an oversize resource")
+}
+
+// An ARN of the maximum length AWS accepts is still matched normally.
+func TestEvaluate_MaximumLengthResourceMatches(t *testing.T) {
+	prefix := "arn:aws:s3:::bkt/"
+	key := prefix + strings.Repeat("a", 2048-len("bkt/"))
+	p := []iampolicy.PolicyDocument{doc("Allow", "s3:*", "arn:aws:s3:::bkt/*a")}
+	assert.Equal(t, iampolicy.Allow, iampolicy.EvaluateWithKeys("s3:GetObject", key, p, nil))
+}
+
+// An s3:prefix longer than any S3 key takes the fail-closed result in a
+// StringLike condition, so a Deny that names it still applies.
+func TestEvaluate_OversizeConditionValueTakesFailClosed(t *testing.T) {
+	p := []iampolicy.PolicyDocument{{
+		Version: "2012-10-17",
+		Statement: []iampolicy.Statement{
+			{Effect: "Allow", Action: iampolicy.StringOrArr{"s3:ListBucket"}, Resource: iampolicy.StringOrArr{"*"}},
+			{
+				Effect: "Deny", Action: iampolicy.StringOrArr{"s3:ListBucket"}, Resource: iampolicy.StringOrArr{"*"},
+				Condition: map[string]map[string]iampolicy.ConditionValue{
+					"StringLike": {"s3:prefix": {"*" + strings.Repeat("a", 1000) + "b"}},
+				},
+			},
+		},
+	}}
+	keys := iampolicy.ConditionKeys{iampolicy.KeyS3Prefix: strings.Repeat("a", 64<<10)}
+	assert.Equal(t, iampolicy.Deny, iampolicy.EvaluateWithKeys("s3:ListBucket", "arn:aws:s3:::bkt", p, keys))
 }

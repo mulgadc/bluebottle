@@ -1,6 +1,7 @@
 package iampolicy
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -311,4 +312,29 @@ func TestSplitARN(t *testing.T) {
 			assert.Equal(t, tt.want, got)
 		})
 	}
+}
+
+// benchMatch measures matchPattern for one pattern and value shape.
+func benchMatch(b *testing.B, pattern, value string) {
+	b.Helper()
+	b.ReportAllocs()
+	for b.Loop() {
+		matchPattern(pattern, value, nil, false)
+	}
+}
+
+func BenchmarkMatchPattern_CommonARN(b *testing.B) {
+	benchMatch(b, "arn:aws:s3:::my-bucket/home/*/reports/*.csv",
+		"arn:aws:s3:::my-bucket/home/alice/reports/2026/q4.csv")
+}
+
+// The worst case at the longest value that is matched: every restart after
+// the "*" rescans the whole literal run.
+func BenchmarkMatchPattern_WorstCaseAtLimit(b *testing.B) {
+	benchMatch(b, "*"+strings.Repeat("a", 1024)+"b", strings.Repeat("a", 2048))
+}
+
+// A value past the limit with a policy-sized pattern.
+func BenchmarkMatchPattern_WorstCaseOversizeValue(b *testing.B) {
+	benchMatch(b, "*"+strings.Repeat("a", 10000)+"b", strings.Repeat("a", 64<<10))
 }
