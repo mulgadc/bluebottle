@@ -101,7 +101,7 @@ func matchPattern(pattern, value string, keys ConditionKeys, failClosed bool) bo
 			"pattern", pattern, "matches", failClosed)
 		return failClosed
 	}
-	if tooLongToMatch(expanded, value) {
+	if tooLongToMatch(expanded, value, result != expansionLiteral) {
 		slog.Debug("iampolicy: request value is too long to match a wildcard",
 			"length", len(value), "matches", failClosed)
 		return failClosed
@@ -119,8 +119,18 @@ const maxMatchValueLen = 4096
 
 // tooLongToMatch reports whether value is past maxMatchValueLen for a pattern
 // whose match cost grows with both inputs. "*" and literals cost one pass.
-func tooLongToMatch(pattern, value string) bool {
-	return len(value) > maxMatchValueLen && pattern != "*" && strings.ContainsAny(pattern, "*?")
+func tooLongToMatch(pattern, value string, escapes bool) bool {
+	if len(value) <= maxMatchValueLen || pattern == "*" {
+		return false
+	}
+	for p := 0; p < len(pattern); {
+		_, meta, width := token(pattern, p, escapes)
+		if meta {
+			return true
+		}
+		p += width
+	}
+	return false
 }
 
 // matchesAnyResource reports whether any resource pattern matches, resolving

@@ -342,8 +342,8 @@ func BenchmarkMatchPattern_WorstCaseOversizeValue(b *testing.B) {
 // Past the limit a wildcard match takes failClosed in both directions; "*"
 // and a literal still match, since they cost one pass over the value.
 func TestMatchPattern_ValueLengthLimit(t *testing.T) {
-	atLimit := strings.Repeat("a", maxMatchValueLen)
-	overLimit := atLimit + "a"
+	atLimit := strings.Repeat("a", 4096)
+	overLimit := strings.Repeat("a", 4097)
 	wildcard := "a*a"
 
 	assert.True(t, matchPattern(wildcard, atLimit, nil, false))
@@ -353,13 +353,15 @@ func TestMatchPattern_ValueLengthLimit(t *testing.T) {
 		assert.Equal(t, failClosed, matchPattern("a?*", overLimit, nil, failClosed))
 		assert.True(t, matchPattern("*", overLimit, nil, failClosed))
 		assert.True(t, matchPattern(overLimit, overLimit, nil, failClosed))
+		assert.True(t, matchPattern(atLimit+"${*}", atLimit+"*", nil, failClosed),
+			"an escaped * from ${*} is a literal, not a wildcard")
 	}
 }
 
 // A Deny on a wildcard Resource and a Deny on the same NotResource both apply
 // to a resource past the limit, so neither selector widens access.
 func TestMatchesResource_DenySelectorsPastLimit(t *testing.T) {
-	resource := "arn:aws:s3:::bkt/" + strings.Repeat("a", maxMatchValueLen)
+	resource := "arn:aws:s3:::bkt/" + strings.Repeat("a", 4096)
 	pattern := "arn:aws:s3:::bkt/*b"
 	deny := Statement{Effect: "Deny", Resource: StringOrArr{pattern}}
 	notDeny := Statement{Effect: "Deny", NotResource: StringOrArr{pattern}}
