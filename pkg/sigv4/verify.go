@@ -15,6 +15,7 @@ import (
 const (
 	redactedValue  = "<redacted>"
 	amzSessionName = "x-amz-security-token"
+	sseCKeyName    = "server-side-encryption-customer-key"
 )
 
 // Verify checks the request signature under secretAccessKey and confirms the credential
@@ -60,14 +61,14 @@ func (req *SignedRequest) CanonicalRequest() string {
 	return req.canonicalRequest(false)
 }
 
-// RedactedCanonicalRequest renders the canonical request with the session token masked in
-// both its header and its presigned query form, for logging a signature mismatch. Everything
-// else is retained: signed header values and a payload hash, never the secret key.
+// RedactedCanonicalRequest renders the canonical request for a signature-mismatch log, with the
+// session token and the SSE-C key and key-MD5 values masked in header and query form. Other
+// signed values and the payload hash are retained.
 func (req *SignedRequest) RedactedCanonicalRequest() string {
 	return req.canonicalRequest(true)
 }
 
-// canonicalRequest builds the canonical request, masking the session token when redact is set.
+// canonicalRequest builds the canonical request, masking secret values when redact is set.
 // Redaction happens after ordering, so a redacted rendering still lines up with the real one.
 func (req *SignedRequest) canonicalRequest(redact bool) string {
 	// SigV4 sorts after encoding, and the two orders differ once a byte falls outside the
@@ -94,7 +95,7 @@ func (req *SignedRequest) canonicalRequest(redact bool) string {
 	pairs := make([]string, len(params))
 	for i, p := range params {
 		value := p.value
-		if redact && strings.EqualFold(p.key, amzSessionName) {
+		if redact && redactedName(p.key) {
 			value = redactedValue
 		}
 
@@ -110,7 +111,7 @@ func (req *SignedRequest) canonicalRequest(redact bool) string {
 	var headers strings.Builder
 	for _, name := range signedHeaders {
 		value := req.Canonical.Headers[name]
-		if redact && strings.EqualFold(name, amzSessionName) {
+		if redact && redactedName(name) {
 			value = redactedValue
 		}
 
@@ -133,6 +134,12 @@ func (req *SignedRequest) canonicalRequest(redact bool) string {
 		strings.Join(signedHeaders, ";"),
 		req.Canonical.ContentHash,
 	}, "\n")
+}
+
+// redactedName reports whether a header or query value under name must not be logged. The
+// SSE-C match also covers the copy-source and key-MD5 forms.
+func redactedName(name string) bool {
+	return strings.EqualFold(name, amzSessionName) || strings.Contains(strings.ToLower(name), sseCKeyName)
 }
 
 // buildStringToSign returns the SigV4 string-to-sign for the given canonical-request hash.
