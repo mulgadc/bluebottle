@@ -328,41 +328,54 @@ func BenchmarkMatchPattern_CommonARN(b *testing.B) {
 		"arn:aws:s3:::my-bucket/home/alice/reports/2026/q4.csv")
 }
 
-// The worst case at the longest value that is matched: every restart after
-// the "*" rescans the whole literal run.
+// The costliest scan that still finishes inside the step budget.
 func BenchmarkMatchPattern_WorstCaseAtLimit(b *testing.B) {
-	benchMatch(b, "*"+strings.Repeat("a", 1024)+"b", strings.Repeat("a", 4096))
+	benchMatch(b, "*"+strings.Repeat("a", 1023)+"b", strings.Repeat("a", 4096))
 }
 
-// A value past the limit with a policy-sized pattern.
+// A long value with a policy-sized pattern: the scan stops at the budget.
 func BenchmarkMatchPattern_WorstCaseOversizeValue(b *testing.B) {
 	benchMatch(b, "*"+strings.Repeat("a", 10000)+"b", strings.Repeat("a", 64<<10))
 }
 
-// Past the limit a wildcard match takes failClosed in both directions; "*"
-// and a literal still match, since they cost one pass over the value.
-func TestMatchPattern_ValueLengthLimit(t *testing.T) {
-	atLimit := strings.Repeat("a", 4096)
-	overLimit := strings.Repeat("a", 4097)
-	wildcard := "a*a"
-
-	assert.True(t, matchPattern(wildcard, atLimit, nil, false))
-	assert.False(t, matchPattern("a*b", atLimit, nil, true))
-	for _, failClosed := range []bool{true, false} {
-		assert.Equal(t, failClosed, matchPattern(wildcard, overLimit, nil, failClosed))
-		assert.Equal(t, failClosed, matchPattern("a?*", overLimit, nil, failClosed))
-		assert.True(t, matchPattern("*", overLimit, nil, failClosed))
-		assert.True(t, matchPattern(overLimit, overLimit, nil, failClosed))
-		assert.True(t, matchPattern(atLimit+"${*}", atLimit+"*", nil, failClosed),
-			"an escaped * from ${*} is a literal, not a wildcard")
+// The budget counts one step per scanned element: "abc" against itself takes
+// three steps, so a budget of two stops before the match finishes.
+func TestScanGlob_Budget(t *testing.T) {
+	for _, escapes := range []bool{false, true} {
+		matched, finished := scanGlob("a?c", "abc", escapes, 3)
+		assert.True(t, matched)
+		assert.True(t, finished)
+		_, finished = scanGlob("a?c", "abc", escapes, 2)
+		assert.False(t, finished)
+		matched, finished = scanGlob("a?c", "abc", escapes, -1)
+		assert.True(t, matched && finished, "a negative budget is unlimited")
 	}
 }
 
-// A Deny on a wildcard Resource and a Deny on the same NotResource both apply
-// to a resource past the limit, so neither selector widens access.
-func TestMatchesResource_DenySelectorsPastLimit(t *testing.T) {
-	resource := "arn:aws:s3:::bkt/" + strings.Repeat("a", 4096)
-	pattern := "arn:aws:s3:::bkt/*b"
+// matchPattern gives the exact result inside the budget and failClosed past
+// it, in both directions. "*", literals and ${*} never reach the budget.
+func TestMatchPattern_StepBudget(t *testing.T) {
+	costly := "*" + strings.Repeat("a", 1023) + "b"
+	inside := strings.Repeat("a", 4096)
+	past := strings.Repeat("a", 64<<10)
+
+	for _, failClosed := range []bool{true, false} {
+		assert.False(t, matchPattern(costly, inside, nil, failClosed), "inside the budget the result is exact")
+		assert.True(t, matchPattern(costly, inside[:4095]+"b", nil, failClosed))
+		assert.Equal(t, failClosed, matchPattern(costly, past, nil, failClosed))
+		assert.True(t, matchPattern("*", past, nil, failClosed))
+		assert.True(t, matchPattern(past, past, nil, failClosed))
+		assert.True(t, matchPattern("a*", past, nil, failClosed))
+		assert.True(t, matchPattern(past+"${*}", past+"*", nil, failClosed),
+			"an escaped * from ${*} is a literal")
+	}
+}
+
+// A Deny on a costly Resource and a Deny on the same NotResource both apply
+// past the budget, so neither selector widens access.
+func TestMatchesResource_DenySelectorsPastBudget(t *testing.T) {
+	resource := "arn:aws:s3:::bkt/" + strings.Repeat("a", 64<<10)
+	pattern := "arn:aws:s3:::bkt/*" + strings.Repeat("a", 1023) + "b"
 	deny := Statement{Effect: "Deny", Resource: StringOrArr{pattern}}
 	notDeny := Statement{Effect: "Deny", NotResource: StringOrArr{pattern}}
 
